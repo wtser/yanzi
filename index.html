@@ -287,6 +287,9 @@
       line-height: 1.5;
     }
 
+    #voiceStatus { margin-top: 0; }
+    #voiceStatus:empty { display: none; }
+
     /* Hidden elements kept for JS compatibility */
     .sr-only {
       position: absolute;
@@ -356,7 +359,13 @@
             语音音色
             <select id="voiceSelect">
               <option value="">系统默认</option>
+              <optgroup label="中文 · Mili 本地合成">
+                <option value="mili:suqing">苏晴（女声）</option>
+                <option value="mili:linxi">林溪（女声）</option>
+                <option value="mili:luchuan">陆川（男声）</option>
+              </optgroup>
             </select>
+            <span class="hint" id="voiceStatus" role="status"></span>
           </label>
           <label>
             防止息屏
@@ -399,6 +408,7 @@
       setCount: document.getElementById('setCount'),
       soundToggle: document.getElementById('soundToggle'),
       voiceSelect: document.getElementById('voiceSelect'),
+      voiceStatus: document.getElementById('voiceStatus'),
       wakeLockToggle: document.getElementById('wakeLockToggle'),
       todaySummary: document.getElementById('todaySummary'),
       runState: document.getElementById('runState'),
@@ -738,7 +748,159 @@
       state.config.voiceLang = voiceLangOf(voice) || defaultConfig.voiceLang;
     }
 
+    // mili-tts: optional Chinese voices synthesized on the device (see mili/README.md).
+    // Until a voice is loaded, or whenever it fails, speak() falls back to the system voice.
+    const MILI_PREFIX = 'mili:';
+    const miliSynthTimeoutMs = 2500;
+    const mili = {
+      worker: null,
+      loads: new Map(), // voice -> { promise, resolve, reject, ready }
+      requests: new Map(), // id -> { resolve, reject }
+      nextId: 1,
+      source: null,
+    };
+
+    function selectedMiliVoice() {
+      const uri = String(state.config.voiceURI || '');
+      return uri.startsWith(MILI_PREFIX) ? uri.slice(MILI_PREFIX.length) : '';
+    }
+
+    function setVoiceStatus(text) {
+      if (els.voiceStatus) els.voiceStatus.textContent = text;
+    }
+
+    function resetMili(error) {
+      if (mili.worker) mili.worker.terminate();
+      mili.worker = null;
+      for (const load of mili.loads.values()) load.reject(error);
+      for (const request of mili.requests.values()) request.reject(error);
+      mili.loads.clear();
+      mili.requests.clear();
+    }
+
+    function handleMiliMessage({ data }) {
+      if (data.type === 'progress') {
+        // Other files may still be arriving after one of them has failed.
+        if (mili.loads.has(data.voice) && data.voice === selectedMiliVoice()) {
+          setVoiceStatus(data.done < 1 ? `正在下载音色 ${Math.floor(data.done * 100)}%` : '正在准备音色…');
+        }
+        return;
+      }
+
+      if (data.type === 'ready' || data.type === 'loadError') {
+        const load = mili.loads.get(data.voice);
+        if (!load) return;
+        if (data.type === 'ready') {
+          load.ready = true;
+          load.resolve();
+        } else {
+          mili.loads.delete(data.voice);
+          load.reject(new Error(data.message));
+        }
+        return;
+      }
+
+      const request = mili.requests.get(data.id);
+      if (!request) return;
+      mili.requests.delete(data.id);
+      if (data.type === 'audio') request.resolve(data);
+      else request.reject(new Error(data.message));
+    }
+
+    function loadMiliVoice(voice) {
+      const existing = mili.loads.get(voice);
+      if (existing) return existing.promise;
+
+      const load = { ready: false };
+      load.promise = new Promise((resolve, reject) => {
+        load.resolve = resolve;
+        load.reject = reject;
+      });
+      mili.loads.set(voice, load);
+      load.promise.then(
+        () => { if (voice === selectedMiliVoice()) setVoiceStatus('音色已就绪，在本机合成'); },
+        () => { if (voice === selectedMiliVoice()) setVoiceStatus('音色加载失败，暂用系统语音'); },
+      );
+
+      try {
+        if (!mili.worker) {
+          mili.worker = new Worker('mili/worker.js', { type: 'module' });
+          mili.worker.onmessage = handleMiliMessage;
+          mili.worker.onerror = () => resetMili(new Error('mili worker failed'));
+        }
+        mili.worker.postMessage({ type: 'load', voice });
+      } catch (e) {
+        resetMili(e);
+      }
+      return load.promise;
+    }
+
+    function withTimeout(promise, ms) {
+      let timer = null;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('timeout')), ms);
+      });
+      return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+    }
+
+    function synthesizeWithMili(voice, text) {
+      const id = mili.nextId++;
+      const result = new Promise((resolve, reject) => {
+        mili.requests.set(id, { resolve, reject });
+        mili.worker.postMessage({ type: 'speak', id, voice, text });
+      });
+      return withTimeout(result, miliSynthTimeoutMs).finally(() => mili.requests.delete(id));
+    }
+
+    function stopMiliPlayback() {
+      const source = mili.source;
+      mili.source = null;
+      if (!source) return;
+      try {
+        source.stop();
+      } catch (e) {}
+    }
+
+    // Resolves once playback ends; rejects if it could not start.
+    async function speakWithMili(voice, text, delayMs, ticket) {
+      const load = mili.loads.get(voice);
+      if (!load || !load.ready) {
+        loadMiliVoice(voice).catch(() => {});
+        throw new Error('voice not ready');
+      }
+
+      const ctx = getAudioContext();
+      if (!ctx) throw new Error('no audio output');
+      const [{ audio, sampleRate }] = await Promise.all([
+        synthesizeWithMili(voice, text),
+        ctx.state === 'running' ? null : withTimeout(ctx.resume(), 1000),
+        new Promise((resolve) => setTimeout(resolve, delayMs)),
+      ]);
+      if (ticket !== speechTicket) return false;
+      if (ctx.state !== 'running') throw new Error('audio output is suspended');
+
+      const buffer = ctx.createBuffer(1, audio.length, sampleRate);
+      buffer.copyToChannel(audio, 0);
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(ctx.destination);
+      return new Promise((resolve) => {
+        const finish = () => {
+          clearTimeout(timer);
+          if (mili.source === source) mili.source = null;
+          resolve(true);
+        };
+        // onended never comes if the system suspends the audio output halfway.
+        const timer = setTimeout(finish, buffer.duration * 1000 + 1500);
+        source.onended = finish;
+        mili.source = source;
+        source.start();
+        speechNeedsGesture = false;
+      });
+    }
+
     function restoreSpeechQueue(forceCancel) {
+      if (forceCancel) stopMiliPlayback();
       const synth = window.speechSynthesis;
       if (!synth) return false;
 
@@ -759,17 +921,29 @@
     }
 
     function speak(text, delayMs, options) {
-      const opts = options || {};
       if (!state.config.sound) return Promise.resolve(false);
 
+      const ticket = ++speechTicket;
+      const delay = delayMs != null ? delayMs : 80;
+      stopMiliPlayback();
+
+      const voice = selectedMiliVoice();
+      if (!voice) return speakWithSystem(text, delay, options, ticket);
+
+      restoreSpeechQueue(true);
+      return speakWithMili(voice, text, delay, ticket).catch(() => (
+        ticket === speechTicket ? speakWithSystem(text, delay, options, ticket) : false
+      ));
+    }
+
+    function speakWithSystem(text, delay, options, ticket) {
+      const opts = options || {};
       const synth = window.speechSynthesis;
       const Utter = window.SpeechSynthesisUtterance;
       if (!synth || !Utter) return Promise.resolve(false);
 
-      const ticket = ++speechTicket;
       const maxRetries = opts.retries !== undefined ? opts.retries : 2;
       const startTimeoutMs = opts.startTimeoutMs || 900;
-      const delay = delayMs != null ? delayMs : 80;
       const shouldCancel = !!opts.forceCancel || !!synth.pending || !!synth.paused || (!!synth.speaking && opts.interrupt !== false);
 
       restoreSpeechQueue(shouldCancel);
@@ -858,13 +1032,14 @@
       const previous = els.voiceSelect.value;
       const desired = state.config.voiceURI ? String(state.config.voiceURI) : '';
 
-      els.voiceSelect.innerHTML = '<option value="">系统默认</option>';
+      els.voiceSelect.querySelectorAll('optgroup[data-system]').forEach((group) => group.remove());
 
       for (const lang of Object.keys(speechTexts)) {
         const langVoices = filterLangVoices(voices, lang);
         if (!langVoices.length) continue;
 
         const group = document.createElement('optgroup');
+        group.dataset.system = '';
         group.label = speechTexts[lang].label;
         for (const v of langVoices) {
           if (!v.voiceURI) continue;
@@ -917,7 +1092,21 @@
         clearPreTransitionAnnouncement();
         syncVoiceConfigFromSelect();
         saveState();
-        speak(currentSpeechTexts().voiceChanged, 200, { forceCancel: true });
+        setVoiceStatus('');
+
+        const announce = () => speak(currentSpeechTexts().voiceChanged, 200, { forceCancel: true });
+        const voice = selectedMiliVoice();
+        if (!voice) {
+          announce();
+          return;
+        }
+
+        // Announce with the new voice once it is loaded, unless something else was said meanwhile.
+        unlockAudioOutput(true);
+        const ticket = ++speechTicket;
+        loadMiliVoice(voice).then(() => {
+          if (ticket === speechTicket && voice === selectedMiliVoice()) announce();
+        }).catch(() => {});
       });
     }
 
@@ -1651,6 +1840,7 @@
       }
 
       initVoiceOptions();
+      if (state.config.sound && selectedMiliVoice()) loadMiliVoice(selectedMiliVoice()).catch(() => {});
       syncWakeLockWithState();
       updateUI();
       stopTickerIfIdle();
